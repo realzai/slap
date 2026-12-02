@@ -46,7 +46,9 @@ slap 15m
 slap 2h
 ```
 
-Press `q`, `Esc`, or `Ctrl-C` to end a session early. Press `i` while a session is running to check your internet connection — a Fast.com-powered speed test with a live gauge and a report in Mbps and MB pulled. If the ship can't reach mission control (no connection), the link check says so gracefully and `space` tries again. Press `i` or `Esc` to return to the timer; the awake session keeps running underneath.
+Press `i` while a session is running to open the Fast.com speed test, which shows a live gauge and reports Mbps and MB downloaded. If the connection fails, the test retries automatically after three seconds while the link check is open. It shows **Connection restored** when data starts flowing again. Press `Space` to retry immediately or run another test after the report appears.
+
+Press `i` or `Esc` from the link check to return to the timer. Press `q` or `Ctrl-C` to end the session early, or press `Esc` from the timer.
 
 When output is redirected or no interactive terminal is available, `slap` runs as a simple text command without the animation.
 
