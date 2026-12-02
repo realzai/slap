@@ -1,6 +1,6 @@
 use std::{
     collections::VecDeque,
-    io::Read,
+    io::{self, Read},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -17,6 +17,7 @@ use serde::Deserialize;
 const API_ENDPOINT: &str = "https://api.fast.com/netflix/speedtest/v2";
 const FALLBACK_TOKEN: &str = "YXNkZmFzZGxmbnNkYWZoYXNkZmhrYWxm";
 pub const TEST_DURATION: Duration = Duration::from_secs(10);
+const DOWNLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 const WORKERS: usize = 6;
 const CHUNK_SIZE: usize = 64 * 1024;
 
@@ -33,7 +34,7 @@ pub enum Update {
     Phase(&'static str),
     Sample { speed_mbps: f64, elapsed: Duration },
     Finished(TestResult),
-    Failed(String),
+    Failed { reason: String, retryable: bool },
 }
 
 #[derive(Debug, Deserialize)]
@@ -63,8 +64,23 @@ impl Location {
 /// `sender`. Never panics; failures are reported as `Update::Failed`.
 pub fn run(sender: Sender<Update>) {
     if let Err(error) = run_inner(&sender) {
-        send(&sender, Update::Failed(error.to_string()));
+        send(
+            &sender,
+            Update::Failed {
+                reason: error.to_string(),
+                retryable: is_connection_failure(&error),
+            },
+        );
     }
+}
+
+fn is_connection_failure(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.is::<io::Error>()
+            || cause
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(|error| error.is_request() || error.is_timeout() || error.is_body())
+    })
 }
 
 fn run_inner(sender: &Sender<Update>) -> Result<()> {
@@ -184,22 +200,46 @@ fn measure_download(
     let bytes = Arc::new(AtomicU64::new(0));
     let stop = Arc::new(AtomicBool::new(false));
 
-    for worker_id in 0..WORKERS {
-        let client = client.clone();
-        let target = targets[worker_id % targets.len()].url.clone();
-        let bytes = Arc::clone(&bytes);
-        let stop = Arc::clone(&stop);
-        thread::spawn(move || download_worker(client, target, bytes, stop));
-    }
+    let workers: Vec<_> = (0..WORKERS)
+        .map(|worker_id| {
+            let client = client.clone();
+            let target = targets[worker_id % targets.len()].url.clone();
+            let bytes = Arc::clone(&bytes);
+            let stop = Arc::clone(&stop);
+            thread::spawn(move || download_worker(client, target, bytes, stop))
+        })
+        .collect();
 
     let started = Instant::now();
+    let mut last_data = started;
     let mut window = VecDeque::<(Instant, u64)>::new();
     let mut stable_samples = Vec::new();
 
     loop {
         thread::sleep(Duration::from_millis(200));
+        if workers.iter().all(thread::JoinHandle::is_finished) {
+            let error = workers
+                .into_iter()
+                .filter_map(|worker| worker.join().ok()?.err())
+                .max_by_key(is_connection_failure)
+                .context("all download workers stopped")?;
+            return Err(error).context("the download was interrupted");
+        }
+
         let now = Instant::now();
         let total = bytes.load(Ordering::Relaxed);
+        let previous_total = window.back().map_or(0, |(_, bytes)| *bytes);
+        if total > previous_total {
+            last_data = now;
+        }
+        if now.duration_since(last_data) >= DOWNLOAD_IDLE_TIMEOUT {
+            stop.store(true, Ordering::Relaxed);
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the download stopped receiving data",
+            )
+            .into());
+        }
         window.push_back((now, total));
         while window.len() > 2
             && now.duration_since(window.front().expect("window is not empty").0)
@@ -246,29 +286,24 @@ fn measure_download(
     Ok((average, bytes.load(Ordering::Relaxed)))
 }
 
-fn download_worker(client: Client, url: String, bytes: Arc<AtomicU64>, stop: Arc<AtomicBool>) {
+fn download_worker(
+    client: Client,
+    url: String,
+    bytes: Arc<AtomicU64>,
+    stop: Arc<AtomicBool>,
+) -> Result<()> {
     let mut buffer = vec![0_u8; CHUNK_SIZE];
     while !stop.load(Ordering::Relaxed) {
-        let response = client
-            .get(&url)
-            .send()
-            .and_then(|response| response.error_for_status());
-        let Ok(mut response) = response else {
-            return;
-        };
-        loop {
-            match response.read(&mut buffer) {
-                Ok(0) => break,
-                Ok(count) => {
-                    bytes.fetch_add(count as u64, Ordering::Relaxed);
-                    if stop.load(Ordering::Relaxed) {
-                        return;
-                    }
-                }
-                Err(_) => return,
+        let mut response = client.get(&url).send()?.error_for_status()?;
+        while !stop.load(Ordering::Relaxed) {
+            let count = response.read(&mut buffer)?;
+            if count == 0 {
+                break;
             }
+            bytes.fetch_add(count as u64, Ordering::Relaxed);
         }
     }
+    Ok(())
 }
 
 fn send(sender: &Sender<Update>, update: Update) {

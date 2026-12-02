@@ -22,6 +22,8 @@ use ratatui::{
 };
 
 const TICK_RATE: Duration = Duration::from_millis(80);
+const NET_RETRY_DELAY: Duration = Duration::from_secs(3);
+const CONNECTION_RESTORED: &str = "Connection restored";
 
 pub fn run(duration: Duration, caffeinate: &mut Child) -> Result<()> {
     let mut terminal = TerminalGuard::new()?;
@@ -83,6 +85,8 @@ struct NetCheck {
     live_elapsed: Duration,
     result: Option<TestResult>,
     error: Option<String>,
+    retry_at: Option<Instant>,
+    connection_restored: bool,
     receiver: Option<Receiver<Update>>,
 }
 
@@ -96,6 +100,8 @@ impl NetCheck {
             live_elapsed: Duration::ZERO,
             result: None,
             error: None,
+            retry_at: None,
+            connection_restored: false,
             receiver: None,
         }
     }
@@ -119,11 +125,22 @@ impl NetCheck {
         self.live_speed_mbps = 0.0;
         self.live_elapsed = Duration::ZERO;
         self.result = None;
-        self.error = None;
+        if self.retry_at.take().is_none() {
+            self.error = None;
+        }
+        self.connection_restored = false;
         std::thread::spawn(move || speedtest::run(sender));
     }
 
     fn pump(&mut self) {
+        if self.open
+            && self
+                .retry_at
+                .is_some_and(|retry_at| Instant::now() >= retry_at)
+        {
+            self.start();
+        }
+
         loop {
             let Some(receiver) = self.receiver.as_ref() else {
                 return;
@@ -140,19 +157,28 @@ impl NetCheck {
                 } => {
                     self.live_speed_mbps = speed_mbps;
                     self.live_elapsed = elapsed;
+                    if speed_mbps > 0.0 && self.error.take().is_some() {
+                        self.connection_restored = true;
+                    }
                 }
                 Update::Finished(result) => {
                     self.result = Some(result);
                     self.running = false;
                     self.receiver = None;
                 }
-                Update::Failed(reason) => {
+                Update::Failed { reason, retryable } => {
                     self.error = Some(reason);
+                    self.retry_at = retryable.then(|| Instant::now() + NET_RETRY_DELAY);
+                    self.connection_restored = false;
                     self.running = false;
                     self.receiver = None;
                 }
             }
         }
+    }
+
+    fn reconnecting(&self) -> bool {
+        self.retry_at.is_some() || (self.running && self.error.is_some())
     }
 }
 
@@ -391,6 +417,7 @@ fn draw_complete(frame: &mut Frame, duration: Duration) {
 
 fn draw_netcheck(frame: &mut Frame, remaining: Duration, frame_number: u64, net: &NetCheck) {
     let area = frame.area();
+    let reconnecting = net.reconnecting();
     if area.width < 28 || area.height < 9 {
         draw_net_compact(frame, area, net, frame_number);
         return;
@@ -398,18 +425,27 @@ fn draw_netcheck(frame: &mut Frame, remaining: Duration, frame_number: u64, net:
 
     draw_stars(frame, area, frame_number);
     draw_net_header(frame, area);
+    if net.connection_restored {
+        draw_centered(
+            frame,
+            Rect::new(area.x, area.y + 1, area.width, 1),
+            CONNECTION_RESTORED.to_owned(),
+            Color::Green,
+            true,
+        );
+    }
     let content = Rect::new(
         area.x,
         area.y + 2,
         area.width,
         area.height.saturating_sub(4),
     );
-    if net.running {
+    if net.running && !reconnecting {
         draw_net_running(frame, content, net, frame_number);
     } else if let Some(result) = net.result.as_ref() {
         draw_net_report(frame, content, result);
     } else {
-        draw_net_offline(frame, content, net, frame_number);
+        draw_net_failure(frame, content, net, frame_number);
     }
     draw_net_footer(frame, area, remaining);
 }
@@ -588,37 +624,33 @@ fn draw_net_report(frame: &mut Frame, area: Rect, result: &TestResult) {
     }
 }
 
-fn draw_net_offline(frame: &mut Frame, area: Rect, net: &NetCheck, frame_number: u64) {
+fn draw_net_failure(frame: &mut Frame, area: Rect, net: &NetCheck, frame_number: u64) {
     let middle = area.y + area.height / 2;
+    let (title, hint, ship_color) = if net.reconnecting() {
+        ("NO SIGNAL", "Retrying automatically", Color::Yellow)
+    } else {
+        ("CHECK FAILED", "press space to try again", Color::DarkGray)
+    };
 
     draw_centered(
         frame,
         Rect::new(area.x, middle.saturating_sub(3), area.width, 1),
         format!("{}=[◇]▶", plume(frame_number)),
-        Color::DarkGray,
+        ship_color,
         false,
     );
     draw_centered(
         frame,
         Rect::new(area.x, middle.saturating_sub(1), area.width, 1),
-        "NO SIGNAL".to_owned(),
+        title.to_owned(),
         Color::Yellow,
         true,
     );
-    draw_centered(
-        frame,
-        Rect::new(area.x, middle, area.width, 1),
-        "You appear to be offline — mission control is out of range.".to_owned(),
-        Color::DarkGray,
-        false,
-    );
-    if area.width >= 44
-        && let Some(reason) = net.error.as_deref()
-    {
+    if let Some(reason) = net.error.as_deref() {
         draw_centered(
             frame,
-            Rect::new(area.x, middle + 1, area.width, 1),
-            truncate(reason, area.width as usize / 2),
+            Rect::new(area.x, middle, area.width, 1),
+            truncate(reason, area.width.saturating_sub(4) as usize),
             Color::DarkGray,
             false,
         );
@@ -626,7 +658,7 @@ fn draw_net_offline(frame: &mut Frame, area: Rect, net: &NetCheck, frame_number:
     draw_centered(
         frame,
         Rect::new(area.x, middle + 3, area.width, 1),
-        "press space to try again".to_owned(),
+        hint.to_owned(),
         Color::Gray,
         false,
     );
@@ -639,7 +671,15 @@ fn draw_net_compact(frame: &mut Frame, area: Rect, net: &NetCheck, frame_number:
         2 => "≋=[◇]▶",
         _ => "~=[◇]▶",
     };
-    let status = if net.running {
+    let reconnecting = net.reconnecting();
+    let (status_color, ship_color) = if reconnecting {
+        (Color::Yellow, Color::Yellow)
+    } else {
+        (Color::White, Color::LightMagenta)
+    };
+    let status = if reconnecting {
+        "No signal. Retrying…".to_owned()
+    } else if net.running {
         if net.live_speed_mbps > 0.0 {
             format!("{:.1} Mbps · testing", net.live_speed_mbps)
         } else {
@@ -652,24 +692,33 @@ fn draw_net_compact(frame: &mut Frame, area: Rect, net: &NetCheck, frame_number:
             result.bytes as f64 / 1_000_000.0
         )
     } else {
-        "no signal · offline".to_owned()
+        "Check failed".to_owned()
     };
-    let lines = vec![
-        Line::styled(
-            "SLAP · LINK CHECK",
-            Style::default()
-                .fg(Color::LightCyan)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Line::styled(
-            status,
-            Style::default()
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Line::styled(ship, Style::default().fg(Color::LightMagenta)),
-        Line::styled("i back · space again", Style::default().fg(Color::DarkGray)),
-    ];
+    let mut lines = vec![Line::styled(
+        "SLAP · LINK CHECK",
+        Style::default()
+            .fg(Color::LightCyan)
+            .add_modifier(Modifier::BOLD),
+    )];
+    if net.connection_restored {
+        lines.push(Line::styled(
+            CONNECTION_RESTORED,
+            Style::default().fg(Color::Green),
+        ));
+    }
+    lines.push(Line::styled(
+        status,
+        Style::default()
+            .fg(status_color)
+            .add_modifier(Modifier::BOLD),
+    ));
+    if !net.connection_restored {
+        lines.push(Line::styled(ship, Style::default().fg(ship_color)));
+    }
+    lines.push(Line::styled(
+        "i back · space again",
+        Style::default().fg(Color::DarkGray),
+    ));
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), area);
 }
 
@@ -798,9 +847,13 @@ mod tests {
     use ratatui::{Terminal, backend::TestBackend};
 
     fn render(net: &NetCheck, width: u16, height: u16) -> String {
+        render_frame(net, width, height, 0)
+    }
+
+    fn render_frame(net: &NetCheck, width: u16, height: u16, frame_number: u64) -> String {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal
-            .draw(|frame| draw_netcheck(frame, Duration::from_secs(300), 0, net))
+            .draw(|frame| draw_netcheck(frame, Duration::from_secs(300), frame_number, net))
             .unwrap();
         let buffer = terminal.backend().buffer().clone();
         buffer.content().iter().map(|cell| cell.symbol()).collect()
@@ -836,8 +889,16 @@ mod tests {
     fn offline_check() -> NetCheck {
         let mut net = NetCheck::new();
         net.open = true;
-        net.running = false;
-        net.error = Some("could not reach Fast.com".to_owned());
+        net.running = true;
+        let (sender, receiver) = mpsc::channel();
+        net.receiver = Some(receiver);
+        sender
+            .send(Update::Failed {
+                reason: "could not reach Fast.com".to_owned(),
+                retryable: true,
+            })
+            .unwrap();
+        net.pump();
         net
     }
 
@@ -845,15 +906,63 @@ mod tests {
     fn offline_state_is_graceful() {
         let text = render(&offline_check(), 80, 24);
         assert!(text.contains("NO SIGNAL"));
-        assert!(text.contains("offline"));
-        assert!(text.contains("press space to try again"));
+        assert!(text.contains("could not reach Fast.com"));
+        assert!(text.contains("Retrying automatically"));
     }
 
     #[test]
     fn offline_state_compact_stays_small() {
         let text = render(&offline_check(), 24, 8);
-        assert!(text.contains("no signal"));
+        assert!(text.contains("No signal. Retrying…"));
         assert!(text.contains("i back"));
+    }
+
+    #[test]
+    fn retry_view_keeps_animating_until_data_arrives() {
+        let mut net = offline_check();
+        let frame_number = 17;
+        let waiting = render_frame(&net, 80, 24, frame_number);
+        let waiting_compact = render_frame(&net, 24, 8, frame_number);
+        assert_ne!(waiting, render(&net, 80, 24));
+        assert_ne!(waiting_compact, render(&net, 24, 8));
+
+        let (sender, receiver) = mpsc::channel();
+        net.receiver = Some(receiver);
+        net.running = true;
+        net.retry_at = None;
+
+        sender.send(Update::Phase("Opening the taps")).unwrap();
+        sender
+            .send(Update::Sample {
+                speed_mbps: 0.0,
+                elapsed: Duration::from_millis(200),
+            })
+            .unwrap();
+        net.pump();
+        assert_eq!(render_frame(&net, 80, 24, frame_number), waiting);
+        assert_eq!(render_frame(&net, 24, 8, frame_number), waiting_compact);
+
+        sender
+            .send(Update::Sample {
+                speed_mbps: 12.5,
+                elapsed: Duration::from_secs(1),
+            })
+            .unwrap();
+        net.pump();
+        assert!(render(&net, 24, 8).contains("Connection restored"));
+
+        sender
+            .send(Update::Finished(TestResult {
+                speed_mbps: 12.5,
+                bytes: 15_000_000,
+                latency_ms: 21,
+                server: "Frankfurt, Germany".to_owned(),
+            }))
+            .unwrap();
+        net.pump();
+        let text = render(&net, 80, 24);
+        assert!(text.contains("Connection restored"));
+        assert!(text.contains("MB pulled"));
     }
 
     #[test]
